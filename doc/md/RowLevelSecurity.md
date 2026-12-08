@@ -38,7 +38,7 @@ und ersetzt das frühere `rowlevelexample.adoc`.
 * **Zeilen mit `SecurityToken = NULL` sind für alle sichtbar.** Speichernde Prozeduren müssen den Token immer setzen, Altdaten müssen bewusst behandelt werden.
 * **Gruppen vergeben ihre Tokens an alle Mitglieder.** Eine Gruppe `#a#b#c` lässt jedes Mitglied die Zeilen von a, b und c sehen
   (so bekommt ein Gruppenleiter die Zeilen seiner Mitarbeiter). Eine Gruppe mit den Tokens *aller* Mitarbeiter ist deshalb **kein** Weg, dass jeder nur seine eigenen Zeilen sieht.
-  Dafür gibt es den Platzhalter `$user` (siehe Abschnitt 6): Er steht in der Gruppe für den Login-Namen des jeweiligen Mitglieds.
+  Dafür gibt es Platzhalter wie `$user` oder `$extensionAttribute1` (siehe Abschnitt 6): Sie stehen in der Gruppe für einen Wert des jeweiligen Mitglieds.
 * **Prozeduren:** RLS filtert nur das *Ergebnis* (Output-Parameter bzw. ResultSet), und nur, wenn dieses eine Spalte `SecurityToken` enthält
   (sonst Fehler `msg.MissingSecurityTokenColumn`). Die Ausführung selbst (Insert/Update/Delete) wird **nicht** verhindert.
   Zugriffsprüfungen für schreibende Prozeduren müssen in der Prozedur erfolgen. Der Benutzername steht dort über `dbo.xfCasUser()` zur Verfügung, die Authorities (AD-Gruppen, Memberships) über den Session-Context, siehe [Abschnitt 7](#7-benutzer-und-gruppen-in-sql-prozeduren).
@@ -137,21 +137,57 @@ Beim Update darf der Token nicht verändert werden. Wird ein Eintrag ohne Token 
 | `msg.MissingSecurityTokenColumn` | Prozedur/View mit `RowLevelSecurity = 1` liefert keine Spalte `SecurityToken`. |
 | Änderung an fremden Zeilen möglich | RLS wirkt nicht auf die Ausführung von Prozeduren, Prüfung in der Prozedur ergänzen. |
 
-## 6. Platzhalter `$user`: eigene Zeilen ohne eigene Gruppe pro Benutzer
+## 6. Platzhalter: eigene Zeilen ohne eigene Gruppe pro Benutzer
 
-Ist der SecurityToken der Zeilen der **Login-Name** des Benutzers, braucht man keine Gruppe pro Benutzer und keinen Eintrag in `xtcasUser`.
-Der Platzhalter `$user` in `xtcasUserGroup.SecurityToken` steht für den Login-Namen des angemeldeten Benutzers.
-Mit der Gruppe `G_SIS_User` und dem SecurityToken `#$user#G_SIS_User` aus Abschnitt 4.2 gilt:
+Eine Gruppe mit einer Liste der Tokens aller Benutzer ist keine Lösung, weil jedes Mitglied alle Tokens der Gruppe erhält (Abschnitt 2).
+Stattdessen steht in `xtcasUserGroup.SecurityToken` ein **Platzhalter der Form `$name`**. Er steht für einen Wert des angemeldeten Benutzers:
+
+| Platzhalter | Wert |
+|---|---|
+| `$user` | Login-Name des Benutzers |
+| `$<Attributname>` | Wert des gleichnamigen AD-Attributs, z.B. `$extensionAttribute1` (Groß-/Kleinschreibung egal) |
+
+Beispiel mit dem Login-Namen als Token (Abschnitt 4.2):
+
+```sql
+insert into xtcasUserGroup (KeyText, SecurityToken) values ('G_SIS_User', '#$user#G_SIS_User')
+```
 
 Ein Mitglied mit dem Login-Namen `janiak` bekommt dadurch den Filter `SecurityToken IS NULL OR SecurityToken IN ('janiak', 'g_sis_user')`.
 
-Regeln:
+### AD-Attribute als Token
+
+Steht der Token nicht im Login-Namen, sondern in einem AD-Attribut (z.B. der KeyText des zugehörigen Employees in `extensionAttribute1`), wird das Attribut als Platzhalter verwendet:
+
+1. Das Attribut in der Property `security.ldap.user.attributes` eintragen (kommagetrennt, siehe `properties.adoc`), z.B. `security.ldap.user.attributes=extensionAttribute1`.
+   Nur diese Attribute liest das CAS beim LDAP-Login aus. Ohne den Eintrag wird der Platzhalter nicht aufgelöst.
+2. Den Platzhalter in der Gruppe verwenden:
+
+   ```sql
+   insert into xtcasUserGroup (KeyText, SecurityToken) values ('G_SIS_User', '#$extensionAttribute1#G_SIS_User')
+   ```
+
+Ein Mitglied, dessen `extensionAttribute1` den Wert `JANIAKL` hat, bekommt den Filter `SecurityToken IS NULL OR SecurityToken IN ('JANIAKL', 'g_sis_user')`.
+
+**Woher kommt der Wert?**
+
+| Anmeldung | Wert für `$extensionAttribute1` |
+|---|---|
+| `ldap` | Das AD-Attribut. Ist es leer oder fehlt es, gilt ersatzweise der `UserSecurityToken` aus `xtcasUser` (ohne `#`). |
+| `database`, `oidc` | Der `UserSecurityToken` aus `xtcasUser` (ohne `#`). So lassen sich lokale Tests ohne AD durchführen: `xtcasUser.UserSecurityToken` auf den gewünschten Token setzen. |
+
+Gibt es weder AD-Attribut noch `xtcasUser`-Eintrag, hat der Benutzer für den Platzhalter **keinen** Token. Er sieht dann nur Zeilen ohne SecurityToken.
+
+> **Sicherheit:** Der Wert des AD-Attributs bestimmt, welche Zeilen ein Benutzer sieht. Dürfen Benutzer ihr eigenes Attribut im AD ändern, können sie sich fremde Zeilen freischalten.
+> Das Schreibrecht auf das Attribut darf nur Administratoren haben.
+
+### Regeln
 
 * Der Platzhalter wirkt nur, wenn die Gruppe **mindestens einen weiteren Token** enthält, den der Benutzer besitzt (hier `G_SIS_User`, also die AD-Gruppe).
   Ohne diese Mitgliedschaft wird er ignoriert, und jeder andere Benutzer, der die Gruppe nicht hat, bekommt dadurch keine Rechte.
-* Der Platzhalter wird **nicht** als Authority an den Benutzer vergeben. Er erscheint nicht in den Tokens des Benutzers und nicht in `casAuthorities`.
-* Er kann in der Liste an beliebiger Stelle stehen und mit weiteren Tokens kombiniert werden (z.B. `#$user#G_SIS_User#leiter`).
-* Die Prozeduren müssen den Login-Namen als Token speichern, siehe Abschnitt 4.5 (`dbo.xfCasUser()`).
+* Platzhalter werden **nicht** als Authority an den Benutzer vergeben. Sie erscheinen weder in den Tokens des Benutzers noch in `casAuthorities`.
+* Sie können in der Liste an beliebiger Stelle stehen und mit weiteren Tokens kombiniert werden (z.B. `#$extensionAttribute1#G_SIS_User#leiter`).
+* Die Prozeduren müssen denselben Token speichern, den der Platzhalter liefert (siehe Abschnitt 4.5 und Abschnitt 7).
 * Tokens werden vor dem Einbau in die SQL-Abfrage maskiert (Hochkommas).
 
 ## 7. Benutzer und Gruppen in SQL-Prozeduren
@@ -162,6 +198,7 @@ Das CAS setzt vor jedem Prozeduraufruf (SQL Server: `sys.sp_set_session_context`
 |---|---|---|---|
 | `casUser` | Login-Name | `dbo.xfCasUser()` | `my.app_user` |
 | `casAuthorities` | Authorities (AD-Gruppen, Memberships, Rollen) als `#a#b#c#`, höchstens 4000 Zeichen | `session_context(N'casAuthorities')` | `my.app_authorities` |
+| `casAttr:<Name>` | Wert des in `security.ldap.user.attributes` konfigurierten Attributs `<Name>` für den Benutzer (mit Ersatz aus `xtcasUser`, siehe Abschnitt 6); ohne Wert `NULL` | `session_context(N'casAttr:extensionAttribute1')` | `my.app_attr_extensionattribute1` |
 
 Damit kann eine Prozedur prüfen, ob der Benutzer Mitglied einer AD-Gruppe ist, ohne dass `xtcasUser` gepflegt wird:
 

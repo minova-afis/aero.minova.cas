@@ -54,8 +54,8 @@ select KeyText, SecurityToken from xtcasUserGroup
 
 > **Achtung:** Eine Gruppe mit den Tokens `#a#b#c` lässt *jedes* Mitglied die Zeilen von a, b und c sehen.
 > Soll jeder nur seine **eigenen** Zeilen sehen, braucht jeder User eine eigene Gruppe (`KeyText` = sein Token, `SecurityToken` = `#<Token>`),
-> keine gemeinsame Gruppe mit allen Tokens. Ist der Token der Login-Name, genügt eine Gruppe mit dem Platzhalter `$user`
-> (z.B. `#$user#G_SIS_User`, siehe [`RowLevelSecurity.md`](../../../doc/md/RowLevelSecurity.md)).
+> keine gemeinsame Gruppe mit allen Tokens. Ist der Token der Login-Name oder ein AD-Attribut, genügt eine Gruppe mit einem Platzhalter
+> (`$user` bzw. z.B. `$extensionAttribute1`, z.B. `#$user#G_SIS_User`, siehe [`RowLevelSecurity.md`](../../../doc/md/RowLevelSecurity.md)).
 
 ## Tabellenzugriffserlaubnis
 

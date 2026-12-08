@@ -5,6 +5,9 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0).
 
 ## \[UNRELEASED\] - XXXX-XX-XX
 
+- RowLevelSecurity: AD-Attribute als Token. Die Property `security.ldap.user.attributes` (kommagetrennt, z.B. `extensionAttribute1`) legt fest, welche Attribute beim LDAP-Login gelesen werden. Sie stehen als Platzhalter `$<Attributname>` in `xtcasUserGroup.SecurityToken` zur Verfügung (wie `$user`, nur mit dem Attributwert) und im SQL-Session-Context unter `casAttr:<Attributname>` (PostgreSQL: `my.app_attr_<name>`). Fehlt das Attribut oder erfolgt die Anmeldung nicht per LDAP, gilt ersatzweise `xtcasUser.UserSecurityToken`. Neu: `CasLdapUserDetails`.
+
+
 ## \[13.10.0\] - 2026-11-26
 
 - **Breaking Change:** aero.minova:spring.maven.root von 11.3.5 auf 12.0.0 aktualisieren (dadurch: Spring Boot 3.5.16 → 4.2.0, Spring Framework 6.2.19 → 7.1.0, Spring Security 6.5.11 → 7.2.0, Tomcat 10.1.55 → 11.0.27, Hibernate 6 → 7). Behebt die bekannten CVEs in Spring (spring-webmvc), Tomcat, Netty, Jackson, httpcore5, PostgreSQL-JDBC und mssql-jdbc.

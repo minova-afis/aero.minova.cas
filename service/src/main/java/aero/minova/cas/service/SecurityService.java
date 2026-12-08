@@ -44,6 +44,90 @@ public class SecurityService {
 	 */
 	public static final String USER_PLACEHOLDER = "$user";
 
+	/**
+	 * Allgemein steht ein Token der Form {@code $name} in {@code xtcasUserGroup.SecurityToken} für einen Wert des angemeldeten Benutzers: {@code $user} für den
+	 * Login-Namen, jeder andere Name für das gleichnamige AD-Attribut (siehe {@code security.ldap.user.attributes}), z.B. {@code $extensionAttribute1}.
+	 */
+	public static final String PLACEHOLDER_PREFIX = "$";
+
+	/** Kommagetrennte Liste von AD-Attributen, die beim LDAP-Login gelesen und als Platzhalter verwendbar sind. */
+	@org.springframework.beans.factory.annotation.Value("${security.ldap.user.attributes:}")
+	private String ldapUserAttributes;
+
+	/** @return <code>true</code>, wenn der Token ein Platzhalter der Form {@code $name} ist. */
+	public static boolean isPlaceholder(String token) {
+		return token != null && token.length() > 1 && token.startsWith(PLACEHOLDER_PREFIX);
+	}
+
+	/** Zerlegt die kommagetrennte Liste der Attributnamen. Leere Einträge und Duplikate (ohne Beachtung der Schreibweise) werden entfernt. */
+	public static List<String> parseAttributeNames(String commaSeparated) {
+		List<String> names = new ArrayList<>();
+		if (commaSeparated == null) {
+			return names;
+		}
+		for (String name : commaSeparated.split(",")) {
+			String trimmed = name.trim();
+			if (!trimmed.isEmpty() && names.stream().noneMatch(trimmed::equalsIgnoreCase)) {
+				names.add(trimmed);
+			}
+		}
+		return names;
+	}
+
+	/** @return Die in {@code security.ldap.user.attributes} konfigurierten AD-Attribute. */
+	public List<String> getConfiguredUserAttributeNames() {
+		return parseAttributeNames(ldapUserAttributes);
+	}
+
+	/**
+	 * Liefert den Wert eines Benutzer-Attributs für den angemeldeten Benutzer. Bei LDAP-Anmeldung ist das der Wert des AD-Attributs. Fehlt er, oder erfolgt die
+	 * Anmeldung nicht per LDAP (z.B. Datenbank-Login für lokale Tests), gilt ersatzweise der {@code UserSecurityToken} aus {@code xtcasUser} (ohne '#').
+	 *
+	 * @param name
+	 *            Name des Attributs, z.B. {@code extensionAttribute1}.
+	 * @return Der Wert oder <code>null</code>, wenn es keinen gibt. Dann hat der Benutzer für diesen Platzhalter keinen Token.
+	 */
+	public String getUserAttribute(String name) {
+		Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+		if (authentication == null || name == null) {
+			return null;
+		}
+		if (authentication.getPrincipal() instanceof aero.minova.cas.ldap.CasLdapUserDetails details) {
+			String value = details.getAttribute(name);
+			if (value != null && !value.isBlank()) {
+				return value.trim();
+			}
+		}
+		return loadUserSecurityToken(authentication.getName());
+	}
+
+	/**
+	 * @param username
+	 *            Login-Name.
+	 * @return Der {@code UserSecurityToken} des Benutzers aus {@code xtcasUser} ohne '#' oder <code>null</code>, wenn es keinen Eintrag oder keinen Wert gibt.
+	 */
+	public String loadUserSecurityToken(String username) {
+		Table tUser = new Table();
+		tUser.setName("xtcasUser");
+		tUser.addColumn(new Column("KeyText", DataType.STRING));
+		tUser.addColumn(new Column("UserSecurityToken", DataType.STRING));
+		tUser.addColumn(new Column("Memberships", DataType.STRING));
+		Row userEntry = new Row();
+		userEntry.setValues(Arrays.asList(new Value(username, null), new Value("", null), new Value("", null)));
+		tUser.addRow(userEntry);
+
+		Table result = unsecurelyGetIndexView(tUser);
+		if (result == null || result.getRows() == null || result.getRows().isEmpty()) {
+			return null;
+		}
+		Value token = result.getRows().get(0).getValues().get(1);
+		if (token == null || token.getStringValue() == null) {
+			return null;
+		}
+		String value = token.getStringValue().replace("#", "").trim();
+		return value.isEmpty() ? null : value;
+	}
+
 	ViewService viewService;
 
 	@Autowired
@@ -132,15 +216,26 @@ public class SecurityService {
 			userPrivileges.addRow(tableNameAndUserToken);
 		}
 
-		// Gruppen mit dem Platzhalter $user: Token steht am Ende oder in der Mitte des Strings. Ob der Benutzer Mitglied der Gruppe ist, wird unten geprüft.
+		// Gruppen mit Platzhaltern ($user und die konfigurierten AD-Attribute): Token steht am Ende oder in der Mitte des Strings.
+		// Ob der Benutzer Mitglied der Gruppe ist, wird unten geprüft.
+		final String currentUser = SecurityContextHolder.getContext().getAuthentication().getName();
 		if (!allUserAuthorities.isEmpty()) {
-			for (String pattern : List.of("%#" + USER_PLACEHOLDER, "%#" + USER_PLACEHOLDER + "#%")) {
-				Row placeholderRow = new Row();
-				placeholderRow.setValues(asList(new Value(privilegeName, null), new Value(pattern, null), new Value("", null), new Value(false, null)));
-				userPrivileges.addRow(placeholderRow);
+			List<String> placeholderNames = new ArrayList<>(List.of(USER_PLACEHOLDER.substring(PLACEHOLDER_PREFIX.length())));
+			for (String attributeName : getConfiguredUserAttributeNames()) {
+				if (placeholderNames.stream().noneMatch(attributeName::equalsIgnoreCase)) {
+					placeholderNames.add(attributeName);
+				}
+			}
+			for (String placeholderName : placeholderNames) {
+				for (String pattern : List.of("%#" + PLACEHOLDER_PREFIX + placeholderName, "%#" + PLACEHOLDER_PREFIX + placeholderName + "#%")) {
+					Row placeholderRow = new Row();
+					placeholderRow.setValues(asList(new Value(privilegeName, null), new Value(pattern, null), new Value("", null), new Value(false, null)));
+					userPrivileges.addRow(placeholderRow);
+				}
 			}
 		}
-		final String currentUser = SecurityContextHolder.getContext().getAuthentication().getName();
+		// Aufgelöste Platzhalter, damit pro Anfrage jedes Attribut nur einmal ermittelt wird.
+		final java.util.Map<String, String> resolvedPlaceholders = new java.util.HashMap<>();
 
 		// Hier bekommen wir Rows zurück, die in irgendeiner Weise unsere Tokens enthalten.
 		List<Row> queryResult = unsecurelyGetIndexView(userPrivileges).getRows();
@@ -152,17 +247,24 @@ public class SecurityService {
 					.map(String::new)//
 					.collect(Collectors.toList());
 
-			// Der Platzhalter $user gilt nur, wenn der Benutzer Mitglied der Gruppe ist, d.h. mindestens einen weiteren Token der Gruppe besitzt.
+			// Ein Platzhalter ($user, $extensionAttribute1, ...) gilt nur, wenn der Benutzer Mitglied der Gruppe ist, d.h. mindestens einen weiteren Token
+			// der Gruppe besitzt.
 			final boolean memberOfPlaceholderGroup = resultAuthorities.stream()//
-					.anyMatch(a -> a != null && !a.isBlank() && !USER_PLACEHOLDER.equalsIgnoreCase(a)
-							&& allUserAuthorities.contains(new SimpleGrantedAuthority(a)));
+					.anyMatch(a -> a != null && !a.isBlank() && !isPlaceholder(a) && allUserAuthorities.contains(new SimpleGrantedAuthority(a)));
 
 			for (String authority : resultAuthorities) {
-				if (USER_PLACEHOLDER.equalsIgnoreCase(authority)) {
-					if (memberOfPlaceholderGroup && currentUser != null && !currentUser.isBlank()) {
-						Row newRow = new Row();
-						newRow.setValues(asList(r.getValues().get(0), new Value(currentUser, null), r.getValues().get(2)));
-						returnRows.add(newRow);
+				if (isPlaceholder(authority)) {
+					if (memberOfPlaceholderGroup) {
+						String value = resolvedPlaceholders.computeIfAbsent(authority.toLowerCase(java.util.Locale.ROOT), key -> {
+							String placeholderName = authority.substring(PLACEHOLDER_PREFIX.length());
+							String resolved = USER_PLACEHOLDER.equalsIgnoreCase(authority) ? currentUser : getUserAttribute(placeholderName);
+							return resolved == null ? "" : resolved;
+						});
+						if (!value.isBlank()) {
+							Row newRow = new Row();
+							newRow.setValues(asList(r.getValues().get(0), new Value(value, null), r.getValues().get(2)));
+							returnRows.add(newRow);
+						}
 					}
 					continue;
 				}
@@ -504,7 +606,7 @@ public class SecurityService {
 
 			// Verschiedene Rollen/Gruppen können dieselbe Berechtigung haben, deshalb rausfiltern. Wir wollen keine Einträge doppelt haben.
 			for (String string : groupSecurityTokens) {
-				if (!USER_PLACEHOLDER.equalsIgnoreCase(string) && !userSecurityTokens.contains(string))
+				if (!isPlaceholder(string) && !userSecurityTokens.contains(string))
 					userSecurityTokens.add(string);
 			}
 		}

@@ -69,6 +69,8 @@ public class ProcedureService {
 	 * Speichert im SQL-Session-Context den Nutzer, der die Abfrage tätigt:
 	 * <ul>
 	 * <li>`casUser`: der Benutzername (SQL: <code>dbo.xfCasUser()</code>),</li>
+	 * <li>`casAttr:<Name>`: je in {@code security.ldap.user.attributes} konfiguriertem Attribut dessen Wert für den Nutzer (SQL:
+	 * <code>session_context(N'casAttr:extensionAttribute1')</code>), siehe {@link SecurityService#getUserAttribute},</li>
 	 * <li>`casAuthorities`: die Authorities des Nutzers (AD-Gruppen, Memberships, Rollen) im Format <code>#a#b#c#</code> (SQL:
 	 * <code>session_context(N'casAuthorities')</code>). So können Prozeduren prüfen, ob der Nutzer z.B. Mitglied einer bestimmten AD-Gruppe ist, ohne dass die
 	 * Gruppe in der Datenbank nachgepflegt werden muss.</li>
@@ -87,7 +89,8 @@ public class ProcedureService {
 
 		String userSql;
 		String authoritiesSql;
-		if (dialect.contains(POSTGRESQLDIALECT)) {
+		final boolean postgres = dialect.contains(POSTGRESQLDIALECT);
+		if (postgres) {
 			userSql = "SET my.app_user = ?;";
 			authoritiesSql = "SET my.app_authorities = ?;";
 		} else if (dialect.contains(H2DIALECT)) {
@@ -99,6 +102,40 @@ public class ProcedureService {
 		}
 		setSessionValue(connection, userSql, BaseService.getCurrentUser());
 		setSessionValue(connection, authoritiesSql, BaseService.getCurrentAuthorities(MAX_SESSION_AUTHORITIES_LENGTH));
+
+		// Konfigurierte Benutzer-Attribute (security.ldap.user.attributes), z.B. extensionAttribute1.
+		for (String attributeName : securityService.getConfiguredUserAttributeNames()) {
+			setSessionAttribute(connection, postgres, attributeName, securityService.getUserAttribute(attributeName));
+		}
+	}
+
+	/**
+	 * Legt ein Benutzer-Attribut im Session-Context ab: SQL Server unter dem Schlüssel {@code casAttr:<Name>} (SQL:
+	 * <code>session_context(N'casAttr:extensionAttribute1')</code>), PostgreSQL als {@code my.app_attr_<name>}. Ohne Wert wird der Eintrag auf NULL gesetzt, damit
+	 * kein Wert aus einer früheren Anfrage auf derselben Connection übrig bleibt.
+	 */
+	private void setSessionAttribute(Connection connection, boolean postgres, String attributeName, String value) throws SQLException {
+		try {
+			if (postgres) {
+				try (var statement = connection.prepareStatement("select set_config(?, ?, false)")) {
+					statement.setString(1, "my.app_attr_" + attributeName.toLowerCase().replaceAll("[^a-z0-9_]", "_"));
+					statement.setString(2, value == null ? "" : value);
+					statement.execute();
+				}
+			} else {
+				try (var statement = connection.prepareCall("exec sys.sp_set_session_context ?, ?;")) {
+					statement.setNString(1, "casAttr:" + attributeName);
+					if (value == null) {
+						statement.setNull(2, Types.NVARCHAR);
+					} else {
+						statement.setNString(2, value);
+					}
+					statement.execute();
+				}
+			}
+		} catch (Exception e) {
+			customLogger.logError("Error while trying to set user attribute '" + attributeName + "' for procedures: ", e);
+		}
 	}
 
 	private void setSessionValue(Connection connection, String sql, String value) throws SQLException {

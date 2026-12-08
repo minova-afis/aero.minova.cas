@@ -532,6 +532,112 @@ class SecurityServiceTests {
 		assertThat(SecurityService.rowLevelSecurity(true, List.of(row))).contains("'o''brien'");
 	}
 
+	private Table xtcasUserResult(String userSecurityToken) {
+		Table result = new Table();
+		result.addColumn(new Column("KeyText", DataType.STRING));
+		result.addColumn(new Column("UserSecurityToken", DataType.STRING));
+		result.addColumn(new Column("Memberships", DataType.STRING));
+		if (userSecurityToken != null) {
+			Row row = new Row();
+			row.addValue(new Value("janiak", null));
+			row.addValue(new Value(userSecurityToken, null));
+			row.addValue(new Value("", null));
+			result.addRow(row);
+		}
+		return result;
+	}
+
+	private void loginWithLdapAttribute(String attributeName, String value) {
+		var essence = new org.springframework.security.ldap.userdetails.LdapUserDetailsImpl.Essence();
+		essence.setUsername("janiak");
+		essence.setDn("cn=janiak,dc=minova,dc=com");
+		essence.setPassword("pw");
+		var details = new aero.minova.cas.ldap.CasLdapUserDetails(essence.createUserDetails(), java.util.Map.of(attributeName, value));
+		org.springframework.security.core.context.SecurityContextHolder.getContext()
+				.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(details, "pw",
+						List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("G_SIS_User"))));
+	}
+
+	@DisplayName("Platzhalter $extensionAttribute1: Mitglied erhält den Wert des AD-Attributs als Token")
+	@Test
+	void test_getPrivilegePermissionAttributePlaceholder() {
+		try {
+			org.springframework.test.util.ReflectionTestUtils.setField(spySecurityService, "ldapUserAttributes", "extensionAttribute1");
+			loginWithLdapAttribute("extensionAttribute1", "JANIAKL");
+			Mockito.doReturn(groupRowResult("#$extensionAttribute1#G_SIS_User", true)).when(spySecurityService).unsecurelyGetIndexView(Mockito.any());
+			Mockito.doNothing().when(spySecurityService).loadAllPrivileges();
+
+			List<Row> result = spySecurityService.getPrivilegePermissions("test");
+
+			assertThat(result).extracting(r -> r.getValues().get(1).getStringValue()).containsExactlyInAnyOrder("G_SIS_User", "JANIAKL");
+		} finally {
+			org.springframework.security.core.context.SecurityContextHolder.clearContext();
+		}
+	}
+
+	@DisplayName("Platzhalter $extensionAttribute1: Die Abfrage enthält die Muster für das konfigurierte Attribut")
+	@Test
+	void test_getPrivilegePermissionAttributePlaceholderQuery() {
+		try {
+			org.springframework.test.util.ReflectionTestUtils.setField(spySecurityService, "ldapUserAttributes", "extensionAttribute1");
+			loginWithLdapAttribute("extensionAttribute1", "JANIAKL");
+			org.mockito.ArgumentCaptor<Table> captor = org.mockito.ArgumentCaptor.forClass(Table.class);
+			Mockito.doReturn(new Table()).when(spySecurityService).unsecurelyGetIndexView(captor.capture());
+			Mockito.doNothing().when(spySecurityService).loadAllPrivileges();
+
+			spySecurityService.getPrivilegePermissions("test");
+
+			assertThat(captor.getValue().getRows()).extracting(r -> r.getValues().get(1).getStringValue())
+					.contains("%#$user", "%#$user#%", "%#$extensionAttribute1", "%#$extensionAttribute1#%");
+		} finally {
+			org.springframework.security.core.context.SecurityContextHolder.clearContext();
+		}
+	}
+
+	@DisplayName("Platzhalter $extensionAttribute1: Ohne AD-Attribut gilt der UserSecurityToken aus xtcasUser")
+	@WithMockUser(username = "janiak", authorities = { "G_SIS_User" })
+	@Test
+	void test_getPrivilegePermissionAttributePlaceholderFallsBackToXtcasUser() {
+		org.springframework.test.util.ReflectionTestUtils.setField(spySecurityService, "ldapUserAttributes", "extensionAttribute1");
+		Mockito.doAnswer(inv -> {
+			Table input = inv.getArgument(0);
+			return "xtcasUser".equals(input.getName()) ? xtcasUserResult("#JANIAKL") : groupRowResult("#$extensionAttribute1#G_SIS_User", true);
+		}).when(spySecurityService).unsecurelyGetIndexView(Mockito.any());
+		Mockito.doNothing().when(spySecurityService).loadAllPrivileges();
+
+		List<Row> result = spySecurityService.getPrivilegePermissions("test");
+
+		assertThat(result).extracting(r -> r.getValues().get(1).getStringValue()).containsExactlyInAnyOrder("G_SIS_User", "JANIAKL");
+	}
+
+	@DisplayName("Platzhalter $extensionAttribute1: Weder AD-Attribut noch xtcasUser, der Benutzer erhält keinen eigenen Token")
+	@WithMockUser(username = "janiak", authorities = { "G_SIS_User" })
+	@Test
+	void test_getPrivilegePermissionAttributePlaceholderWithoutValue() {
+		org.springframework.test.util.ReflectionTestUtils.setField(spySecurityService, "ldapUserAttributes", "extensionAttribute1");
+		Mockito.doAnswer(inv -> {
+			Table input = inv.getArgument(0);
+			return "xtcasUser".equals(input.getName()) ? xtcasUserResult(null) : groupRowResult("#$extensionAttribute1#G_SIS_User", true);
+		}).when(spySecurityService).unsecurelyGetIndexView(Mockito.any());
+		Mockito.doNothing().when(spySecurityService).loadAllPrivileges();
+
+		List<Row> result = spySecurityService.getPrivilegePermissions("test");
+
+		assertThat(result).extracting(r -> r.getValues().get(1).getStringValue()).containsExactly("G_SIS_User");
+	}
+
+	@DisplayName("Platzhalter-Hilfsmethoden")
+	@Test
+	void test_placeholderHelpers() {
+		assertThat(SecurityService.isPlaceholder("$user")).isTrue();
+		assertThat(SecurityService.isPlaceholder("$extensionAttribute1")).isTrue();
+		assertThat(SecurityService.isPlaceholder("$")).isFalse();
+		assertThat(SecurityService.isPlaceholder("G_SIS_User")).isFalse();
+		assertThat(SecurityService.isPlaceholder(null)).isFalse();
+		assertThat(SecurityService.parseAttributeNames(" extensionAttribute1, mail ,,EXTENSIONATTRIBUTE1")).containsExactly("extensionAttribute1", "mail");
+		assertThat(SecurityService.parseAttributeNames(null)).isEmpty();
+	}
+
 	@DisplayName("getPrivilegePermission-Rows überprüfen, aber es gibt keine UserGruppen")
 	@WithMockUser(username = "user", roles = {})
 	@Test

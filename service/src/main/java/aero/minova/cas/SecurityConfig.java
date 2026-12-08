@@ -34,6 +34,7 @@ import org.springframework.web.cors.CorsUtils;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.thymeleaf.extras.springsecurity6.dialect.SpringSecurityDialect;
 
+import aero.minova.cas.ldap.CasLdapUserDetails;
 import aero.minova.cas.ldap.MultipleLdapDomainsAuthenticationProvider;
 import aero.minova.cas.ldap.MultipleLdapServerAddressesUserDetailsManager;
 import aero.minova.cas.service.SecurityService;
@@ -53,6 +54,10 @@ public class SecurityConfig {
 
 	@Value("${security_ldap_address:ldap://mindcsrv.minova.com:3268/}")
 	private String ldapServerAddress;
+
+	/** Kommagetrennte Liste von AD-Attributen, die beim LDAP-Login ausgelesen werden, z.B. {@code extensionAttribute1}. */
+	@Value("${security.ldap.user.attributes:}")
+	private String ldapUserAttributes;
 
 	@Value("${login_dataSource:}")
 	private String loginDataSource;
@@ -197,7 +202,7 @@ public class SecurityConfig {
 
 	@Bean("ldapUser")
 	@ConditionalOnProperty(value = "login_dataSource", havingValue = "ldap")
-	UserDetailsContextMapper userDetailsContextMapper(SecurityService securityService) throws RuntimeException {
+	UserDetailsContextMapper userDetailsContextMapper(SecurityService securityService, aero.minova.cas.CustomLogger customLogger) throws RuntimeException {
 		return new LdapUserDetailsMapper() {
 			@SuppressWarnings("unchecked")
 			@Override
@@ -208,7 +213,23 @@ public class SecurityConfig {
 				List<GrantedAuthority> grantedAuthorities = securityService.loadUserGroupPrivileges(username,
 						userSecurityTokens,
 						(List<GrantedAuthority>) authorities);
-				return super.mapUserFromContext(ctx, username, grantedAuthorities);
+				UserDetails details = super.mapUserFromContext(ctx, username, grantedAuthorities);
+
+				// Ausgewählte AD-Attribute (z.B. extensionAttribute1 = KeyText des Employees) für Platzhalter in xtcasUserGroup.SecurityToken merken.
+				java.util.Map<String, String> attributes = new java.util.HashMap<>();
+				for (String name : SecurityService.parseAttributeNames(ldapUserAttributes)) {
+					String value = ctx.getStringAttribute(name);
+					if (value != null && !value.isBlank()) {
+						attributes.put(name, value.trim());
+						customLogger.logExtension("LDAP attribute '" + name + "' of user '" + username + "': " + value.trim());
+					} else {
+						customLogger.logExtension("LDAP attribute '" + name + "' of user '" + username + "' is missing or empty.");
+					}
+				}
+				if (!attributes.isEmpty() && details instanceof org.springframework.security.ldap.userdetails.LdapUserDetails ldapDetails) {
+					return new CasLdapUserDetails(ldapDetails, attributes);
+				}
+				return details;
 			}
 		};
 	}
